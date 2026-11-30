@@ -18,6 +18,7 @@ jobs:
         env:
           URN_API_KEY: ${{ secrets.URN_API_KEY }}
           ENC_KEY: ${{ secrets.ENC_KEY }}
+          PANEL4_PASSWORD: ${{ secrets.PANEL4_PASSWORD }}
         run: bash scripts/draw.sh
 
       - name: Publish to Pages
