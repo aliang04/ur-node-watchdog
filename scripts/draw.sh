@@ -1,26 +1,43 @@
 #!/bin/bash
-# URnetwork clean US residential node watchdog (GitHub Action version).
-# Adapted from the verified urn-draw.sh (ran on Stockholm 2026-11-30).
-# - URN_API_KEY and ENC_KEY come from environment (GitHub Secrets).
-# - PANEL4_PASSWORD (GitHub Secret) lets it keep CFPilot panel #4's SOCKS5
-#   in sync with the current node: after a healthy check and after every
-#   redraw it PUTs the panel's /config so the panel follows the node.
-#   If the panel sync fails, the node is still published and the next run
+# URnetwork clean US residential node watchdog — MULTI-ACCOUNT version.
+# Manages up to 5 URnetwork accounts (one node each) and pools them into
+# CFPilot panel #4's SOCKS5 (comma-separated, sequential failover), so a
+# single dead node no longer takes the residential line down.
+# - Each account needs URN_API_KEY_<SLUG> from environment (GitHub Secrets).
+#   Slugs: 04, 07, hackerbroxing, prime8, william88. Account 04 also falls
+#   back to the legacy URN_API_KEY secret. An account with no key is skipped
+#   (not configured yet) — so this script can be deployed before all 5
+#   accounts exist, and each account joins the pool as its key is added.
+# - ENC_KEY (one secret, shared) encrypts every account's node link.
+# - PANEL4_PASSWORD (GitHub Secret) keeps panel #4's SOCKS5 in sync with
+#   the live pool: after every run it PUTs the pool (comma-separated).
+#   If the panel sync fails, the nodes are still published and the next run
 #   retries the sync (panel4_updated in status.json records the outcome).
-# - First health-checks the current node (decrypt node.json, test it).
-#   Only redraws when it is dead or missing.
-# - Free tier allows 1 active proxy: the old client is removed before drawing.
-# - Never prints api_key or auth_token. Writes node.json (encrypted SOCKS link),
-#   status.json (public metadata, no token) and state.json (client_id).
-# - Exit 0: node healthy, or new node published. Exit 2: all tries failed.
+# - Per account: node-<slug>.json (encrypted SOCKS link), status-<slug>.json
+#   (public metadata, no token), state-<slug>.json (client_id).
+# - Combined status.json (public, NO tokens) lists all live nodes + pool_count.
+# - Legacy single-account files (node.json / status.json / state.json) are
+#   migrated to the -04 suffixed names on first run.
+# - Free tier allows 1 active proxy per account: the old client is removed
+#   before drawing a replacement for that account.
+# - Never prints api_key or auth_token, and never prints the pool string.
+# - Exit 0: at least one node live (pool non-empty). Exit 2: no live node.
 set -u
 API="https://api.bringyour.com"
-KEY="${URN_API_KEY:-}"
 ENC_KEY="${ENC_KEY:-}"
-[ -z "$KEY" ] && { echo "URN_API_KEY is empty"; exit 1; }
 [ -z "$ENC_KEY" ] && { echo "ENC_KEY is empty"; exit 1; }
 
-api_post() { # $1=path $2=json-body ; prints response body
+ACCOUNTS="04 07 hackerbroxing prime8 william88"
+
+# ---------- migrate legacy single-account files to the -04 names ----------
+for f in node status state; do
+  if [ ! -f "${f}-04.json" ] && [ -f "${f}.json" ]; then
+    cp "${f}.json" "${f}-04.json"
+    echo "migrated legacy ${f}.json -> ${f}-04.json"
+  fi
+done
+
+api_post() { # $1=path $2=json-body ; prints response body (uses global KEY)
   curl -s -m 30 -X POST "$API$1" \
     -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
     -d "$2"
@@ -35,13 +52,13 @@ link_to_socks5() { # socks://TOKEN:@host:port#name -> TOKEN@host:port (panel SOC
 }
 
 # ---------- panel #4 sync ----------
-# Ensures CFPilot panel #4's SOCKS5 equals the current node, so the panel
-# follows every redraw. Uses the panel's own API (login -> PUT /config).
+# Ensures CFPilot panel #4's SOCKS5 equals the given pool string, so the
+# panel follows every redraw. Uses the panel's own API (login -> PUT /config).
 # PANEL4_PASSWORD comes from GitHub Secrets; never printed.
 PANEL4_BASE="${PANEL4_BASE:-https://ozcu6b27y5.pages.dev}"
 PANEL4_PASSWORD="${PANEL4_PASSWORD:-}"
 PANEL4_JAR="/tmp/panel4-cookies.txt"
-sync_panel4() { # $1 = desired socks5 value (TOKEN@host:port)
+sync_panel4() { # $1 = desired socks5 pool string (tokens; never echoed)
   local want="$1"
   [ -z "$PANEL4_PASSWORD" ] && { echo "panel #4 sync skipped: PANEL4_PASSWORD not set"; return 1; }
   rm -f "$PANEL4_JAR"
@@ -55,193 +72,272 @@ sync_panel4() { # $1 = desired socks5 value (TOKEN@host:port)
   put_code=$(printf '%s' "{\"config\": {\"socks5\": \"$want\"}}" | curl -s -m 30 -o /dev/null -w "%{http_code}" -b "$PANEL4_JAR" -X PUT "$PANEL4_BASE/api/v1/config" -H "Content-Type: application/json" --data @-)
   if [ "$put_code" != "200" ]; then echo "panel #4 config PUT failed: HTTP $put_code"; return 1; fi
   cur=$(curl -s -m 30 -b "$PANEL4_JAR" "$PANEL4_BASE/api/v1/config" | jq -r '.config.socks5 // empty')
-  if [ "$cur" = "$want" ]; then echo "panel #4 updated to current node"; return 0; fi
+  if [ "$cur" = "$want" ]; then echo "panel #4 updated to current pool"; return 0; fi
   echo "panel #4 update verification failed"
   return 1
 }
 
-# ---------- 1. health-check current node ----------
-if [ -f node.json ]; then
-  IV=$(jq -r '.iv // empty' node.json)
-  DATA=$(jq -r '.data // empty' node.json)
-  if [ -n "$IV" ] && [ -n "$DATA" ]; then
-    echo "$DATA" | base64 -d > /tmp/cipher.bin 2>/dev/null
-    if openssl enc -d -aes-256-cbc -K "$ENC_KEY" -iv "$IV" -in /tmp/cipher.bin -out /tmp/link.txt 2>/dev/null; then
-      CUR_LINK=$(cat /tmp/link.txt)
-      CUR_SOCKS=$(socks_curl_url "$CUR_LINK")
-      CODE=$(curl -s -m 15 -o /dev/null -w "%{http_code}" --socks5-hostname "$CUR_SOCKS" "https://www.google.com/generate_204")
-      echo "health-check current node: generate_204=$CODE"
-      if [ "$CODE" = "204" ]; then
-        echo "current node healthy"
-        WANT5=$(link_to_socks5 "$CUR_LINK")
-        rm -f /tmp/cipher.bin /tmp/link.txt
-        if sync_panel4 "$WANT5"; then
-          [ -f status.json ] && jq '.panel4_updated = true' status.json > /tmp/status.json && mv /tmp/status.json status.json
-          echo "panel #4 in sync, nothing to do"
-        else
-          echo "WARNING: panel #4 sync failed; will retry next run"
-          [ -f status.json ] && jq '.panel4_updated = false' status.json > /tmp/status.json && mv /tmp/status.json status.json
-        fi
-        exit 0
-      fi
-    else
-      echo "node.json decrypt failed, treating as missing"
-    fi
+# ---------- health-check one account ----------
+# $1 = slug. Returns 0 if the account's node is healthy (sets ACCT_SOCKS5),
+# 1 if dead/missing. Single-strike: one 15s generate_204 curl. A false
+# deletion is now cheap — the pool still has the other accounts' nodes.
+health_check_account() {
+  local slug="$1"
+  local node_file="node-${slug}.json"
+  ACCT_SOCKS5=""
+  [ -f "$node_file" ] || return 1
+  local iv data
+  iv=$(jq -r '.iv // empty' "$node_file")
+  data=$(jq -r '.data // empty' "$node_file")
+  [ -n "$iv" ] && [ -n "$data" ] || return 1
+  echo "$data" | base64 -d > /tmp/cipher.bin 2>/dev/null
+  if ! openssl enc -d -aes-256-cbc -K "$ENC_KEY" -iv "$iv" -in /tmp/cipher.bin -out /tmp/link.txt 2>/dev/null; then
+    echo "account $slug: node decrypt failed, treating as missing"
+    rm -f /tmp/cipher.bin /tmp/link.txt
+    return 1
   fi
+  local link socks code
+  link=$(cat /tmp/link.txt)
+  socks=$(socks_curl_url "$link")
+  code=$(curl -s -m 15 -o /dev/null -w "%{http_code}" --socks5-hostname "$socks" "https://www.google.com/generate_204")
+  echo "account $slug: health-check generate_204=$code"
   rm -f /tmp/cipher.bin /tmp/link.txt
-fi
-echo "current node dead or missing, redrawing"
-
-# ---------- 2. remove old proxy (free tier: 1 active proxy max) ----------
-if [ -f state.json ]; then
-  OLD_ID=$(jq -r '.created_client_id // empty' state.json)
-  if [ -n "$OLD_ID" ]; then
-    echo "removing old client"
-    api_post "/network/remove-client" "{\"client_id\": \"$OLD_ID\"}" >/dev/null
-    sleep 5
+  if [ "$code" = "204" ]; then
+    ACCT_SOCKS5=$(link_to_socks5 "$link")
+    return 0
   fi
-fi
+  return 1
+}
 
-# ---------- 3. US location_id ----------
-LOC_RESP=$(api_post "/network/find-provider-locations" '{"query": "United States"}')
-US_ID=$(echo "$LOC_RESP" | jq -r '.locations[] | select(.location_type=="country" and (.name|test("United States"))) | .location_id' | head -n1)
-if [ -z "$US_ID" ] || [ "$US_ID" = "null" ]; then
-  echo "US country location_id not found. Response keys: $(echo "$LOC_RESP" | jq -r 'keys | join(",")')"
-  exit 1
-fi
-echo "US location_id found"
+# ---------- redraw one account ----------
+# $1 = slug. Uses global KEY (this account's API key). On success writes
+# node-<slug>.json / status-<slug>.json / state-<slug>.json, sets ACCT_SOCKS5
+# and returns 0. On failure (all tries failed) returns 1.
+redraw_account() {
+  local slug="$1"
+  ACCT_SOCKS5=""
+  echo "account $slug: current node dead or missing, redrawing"
 
-# ---------- 4. provider list, fastest first (top 20) ----------
-PROV_RESP=$(api_post "/network/find-providers2" "{\"specs\": [{\"location_id\": \"$US_ID\"}]}")
-PROV_COUNT=$(echo "$PROV_RESP" | jq -r '(.providers // .clients // []) | length')
-echo "providers returned: $PROV_COUNT"
-mapfile -t PROVIDERS < <(echo "$PROV_RESP" | jq -r '(.providers // .clients // []) | sort_by(-(.estimated_bytes_per_second // 0)) | .[0:20][] | "\(.client_id)\t\(.estimated_bytes_per_second // 0)"')
-
-tried=0
-for line in "${PROVIDERS[@]}"; do
-  [ "$tried" -ge 20 ] && break
-  tried=$((tried+1))
-  PID=$(echo "$line" | cut -f1)
-  SPEED=$(echo "$line" | cut -f2)
-  echo ""
-  echo "--- try $tried: provider ${PID:0:12}... speed=$SPEED ---"
-  AUTH_RESP=$(api_post "/network/auth-client" "{\"proxy_config\": {\"initial_device_state\": {\"location\": {\"connect_location_id\": {\"client_id\": \"$PID\"}}}}}")
-  echo "auth-client result keys: $(echo "$AUTH_RESP" | jq -r '(.proxy_config_result // {}) | keys | join(",")')"
-  CREATED_ID=$(echo "$AUTH_RESP" | jq -r '.proxy_config_result.client_id // .client_id // empty')
-  TOKEN=$(echo "$AUTH_RESP" | jq -r '.proxy_config_result.auth_token // empty')
-  SOCKS_URL=$(echo "$AUTH_RESP" | jq -r '.proxy_config_result.socks_proxy_url // empty')
-  echo "token present: $([ -n "$TOKEN" ] && echo yes || echo no) | socks_proxy_url present: $([ -n "$SOCKS_URL" ] && echo yes || echo no) | created client_id present: $([ -n "$CREATED_ID" ] && echo yes || echo no)"
-  if [ -z "$TOKEN" ]; then
-    echo "NO auth_token issued"
-    [ -n "$CREATED_ID" ] && api_post "/network/remove-client" "{\"client_id\": \"$CREATED_ID\"}" >/dev/null
-    sleep 15
-    continue
-  fi
-  if [ -n "$SOCKS_URL" ]; then
-    # NOTE: returned socks_proxy_url carries NO credentials (bare host:port);
-    # the auth_token must be supplied as the SOCKS username.
-    HOST=$(echo "$SOCKS_URL" | sed -E 's#^[a-z0-9+.-]+://([^@]*@)?([^:/]+):([0-9]+).*#\2#')
-    PORT=$(echo "$SOCKS_URL" | sed -E 's#^[a-z0-9+.-]+://([^@]*@)?([^:/]+):([0-9]+).*#\3#')
-  else
-    HOST="crisp.bringyour.com"; PORT="7117"
-  fi
-  SOCKS="socks5h://${TOKEN}:@${HOST}:${PORT}"
-  echo "socks gateway host: $HOST port: $PORT"
-  sleep 3
-  # verify exit via ip-api through the SOCKS proxy (read .proxy/.hosting raw:
-  # jq '// empty' swallows boolean false, which wrongly rejects clean nodes)
-  INFO=$(curl -s -m 30 --socks5-hostname "$SOCKS" "http://ip-api.com/json/?fields=status,country,regionName,city,isp,org,as,proxy,hosting,query")
-  echo "ip-api: $INFO"
-  STATUS=$(echo "$INFO" | jq -r '.status // empty')
-  COUNTRY=$(echo "$INFO" | jq -r '.country // empty')
-  REGION=$(echo "$INFO" | jq -r '.regionName // empty')
-  CITY=$(echo "$INFO" | jq -r '.city // empty')
-  ISP=$(echo "$INFO" | jq -r '.isp // empty')
-  ORG=$(echo "$INFO" | jq -r '.org // empty')
-  AS=$(echo "$INFO" | jq -r '.as // empty')
-  PROXY=$(echo "$INFO" | jq -r '.proxy')
-  HOSTING=$(echo "$INFO" | jq -r '.hosting')
-  QIP=$(echo "$INFO" | jq -r '.query // empty')
-  OK=1; REASONS=""
-  [ "$STATUS" != "success" ] && { OK=0; REASONS="$REASONS status!=success;"; }
-  [ "$COUNTRY" != "United States" ] && { OK=0; REASONS="$REASONS country!=US;"; }
-  [ "$PROXY" != "false" ] || [ "$HOSTING" != "false" ] && { OK=0; REASONS="$REASONS proxy=$PROXY hosting=$HOSTING;"; }
-  echo "$ORG $ISP" | grep -qiE "linode|akamai|amazon|aws|digitalocean|vultr|ovh|hetzner|google cloud|microsoft|azure|alibaba|tencent cloud|oracle cloud|datacenter|data center|hosting|choopa|colo" && { OK=0; REASONS="$REASONS org/isp looks datacenter;"; }
-  [ -z "$CITY" ] || [ -z "$REGION" ] && { OK=0; REASONS="$REASONS missing city/region;"; }
-  if [ "$OK" = "1" ]; then
-    sleep 5
-    INFO2=$(curl -s -m 30 --socks5-hostname "$SOCKS" "http://ip-api.com/json/?fields=status,query,country")
-    echo "re-check: $INFO2"
-    QIP2=$(echo "$INFO2" | jq -r '.query // empty')
-    [ "$QIP2" != "$QIP" ] && { OK=0; REASONS="$REASONS exit IP changed on re-check;"; }
-    if [ "$OK" = "1" ]; then
-      X=$(curl -s -m 15 "http://ipwho.is/${QIP}?fields=country,country_code,city")
-      echo "ipwho.is cross-check: $X"
-      XOK=$(echo "$X" | jq -r '.success // empty')
-      if [ "$XOK" = "false" ] || [ -z "$XOK" ]; then
-        echo "ipwho.is unavailable/rate-limited, skipping cross-check (ip-api already confirmed US twice)"
-      else
-        XCC=$(echo "$X" | jq -r '.country_code // empty')
-        [ "$XCC" != "US" ] && { OK=0; REASONS="$REASONS ipwho.is country!=US;"; }
-      fi
+  # remove old proxy (free tier: 1 active proxy max)
+  local state_file="state-${slug}.json"
+  if [ -f "$state_file" ]; then
+    local old_id
+    old_id=$(jq -r '.created_client_id // empty' "$state_file")
+    if [ -n "$old_id" ]; then
+      echo "account $slug: removing old client"
+      api_post "/network/remove-client" "{\"client_id\": \"$old_id\"}" >/dev/null
+      sleep 5
     fi
   fi
-  if [ "$OK" != "1" ]; then
-    echo "REJECT:$REASONS"
-    [ -n "$CREATED_ID" ] && { api_post "/network/remove-client" "{\"client_id\": \"$CREATED_ID\"}" >/dev/null; echo "removed created client"; }
-    sleep 15
+
+  # US location_id
+  local loc_resp us_id
+  loc_resp=$(api_post "/network/find-provider-locations" '{"query": "United States"}')
+  us_id=$(echo "$loc_resp" | jq -r '.locations[] | select(.location_type=="country" and (.name|test("United States"))) | .location_id' | head -n1)
+  if [ -z "$us_id" ] || [ "$us_id" = "null" ]; then
+    echo "account $slug: US country location_id not found. Response keys: $(echo "$loc_resp" | jq -r 'keys | join(",")')"
+    return 1
+  fi
+  echo "account $slug: US location_id found"
+
+  # provider list, fastest first (top 20)
+  local prov_resp prov_count
+  prov_resp=$(api_post "/network/find-providers2" "{\"specs\": [{\"location_id\": \"$us_id\"}]}")
+  prov_count=$(echo "$prov_resp" | jq -r '(.providers // .clients // []) | length')
+  echo "account $slug: providers returned: $prov_count"
+  local providers
+  mapfile -t providers < <(echo "$prov_resp" | jq -r '(.providers // .clients // []) | sort_by(-(.estimated_bytes_per_second // 0)) | .[0:20][] | "\(.client_id)\t\(.estimated_bytes_per_second // 0)"')
+
+  local tried=0
+  local line pid speed
+  for line in "${providers[@]}"; do
+    [ "$tried" -ge 20 ] && break
+    tried=$((tried+1))
+    pid=$(echo "$line" | cut -f1)
+    speed=$(echo "$line" | cut -f2)
+    echo ""
+    echo "account $slug --- try $tried: provider ${pid:0:12}... speed=$speed ---"
+    local auth_resp created_id token socks_url
+    auth_resp=$(api_post "/network/auth-client" "{\"proxy_config\": {\"initial_device_state\": {\"location\": {\"connect_location_id\": {\"client_id\": \"$pid\"}}}}}")
+    echo "account $slug: auth-client result keys: $(echo "$auth_resp" | jq -r '(.proxy_config_result // {}) | keys | join(",")')"
+    created_id=$(echo "$auth_resp" | jq -r '.proxy_config_result.client_id // .client_id // empty')
+    token=$(echo "$auth_resp" | jq -r '.proxy_config_result.auth_token // empty')
+    socks_url=$(echo "$auth_resp" | jq -r '.proxy_config_result.socks_proxy_url // empty')
+    echo "account $slug: token present: $([ -n "$token" ] && echo yes || echo no) | socks_proxy_url present: $([ -n "$socks_url" ] && echo yes || echo no) | created client_id present: $([ -n "$created_id" ] && echo yes || echo no)"
+    if [ -z "$token" ]; then
+      echo "account $slug: NO auth_token issued"
+      [ -n "$created_id" ] && api_post "/network/remove-client" "{\"client_id\": \"$created_id\"}" >/dev/null
+      sleep 15
+      continue
+    fi
+    local host port
+    if [ -n "$socks_url" ]; then
+      # NOTE: returned socks_proxy_url carries NO credentials (bare host:port);
+      # the auth_token must be supplied as the SOCKS username.
+      host=$(echo "$socks_url" | sed -E 's#^[a-z0-9+.-]+://([^@]*@)?([^:/]+):([0-9]+).*#\2#')
+      port=$(echo "$socks_url" | sed -E 's#^[a-z0-9+.-]+://([^@]*@)?([^:/]+):([0-9]+).*#\3#')
+    else
+      host="crisp.bringyour.com"; port="7117"
+    fi
+    local socks="socks5h://${token}:@${host}:${port}"
+    echo "account $slug: socks gateway host: $host port: $port"
+    sleep 3
+    # verify exit via ip-api through the SOCKS proxy (read .proxy/.hosting raw:
+    # jq '// empty' swallows boolean false, which wrongly rejects clean nodes)
+    local info status country region city isp org as proxy hosting qip
+    info=$(curl -s -m 30 --socks5-hostname "$socks" "http://ip-api.com/json/?fields=status,country,regionName,city,isp,org,as,proxy,hosting,query")
+    echo "account $slug: ip-api: $info"
+    status=$(echo "$info" | jq -r '.status // empty')
+    country=$(echo "$info" | jq -r '.country // empty')
+    region=$(echo "$info" | jq -r '.regionName // empty')
+    city=$(echo "$info" | jq -r '.city // empty')
+    isp=$(echo "$info" | jq -r '.isp // empty')
+    org=$(echo "$info" | jq -r '.org // empty')
+    as=$(echo "$info" | jq -r '.as // empty')
+    proxy=$(echo "$info" | jq -r '.proxy')
+    hosting=$(echo "$info" | jq -r '.hosting')
+    qip=$(echo "$info" | jq -r '.query // empty')
+    local ok=1 reasons=""
+    [ "$status" != "success" ] && { ok=0; reasons="$reasons status!=success;"; }
+    [ "$country" != "United States" ] && { ok=0; reasons="$reasons country!=US;"; }
+    [ "$proxy" != "false" ] || [ "$hosting" != "false" ] && { ok=0; reasons="$reasons proxy=$proxy hosting=$hosting;"; }
+    echo "$org $isp" | grep -qiE "linode|akamai|amazon|aws|digitalocean|vultr|ovh|hetzner|google cloud|microsoft|azure|alibaba|tencent cloud|oracle cloud|datacenter|data center|hosting|choopa|colo" && { ok=0; reasons="$reasons org/isp looks datacenter;"; }
+    [ -z "$city" ] || [ -z "$region" ] && { ok=0; reasons="$reasons missing city/region;"; }
+    if [ "$ok" = "1" ]; then
+      sleep 5
+      local info2 qip2
+      info2=$(curl -s -m 30 --socks5-hostname "$socks" "http://ip-api.com/json/?fields=status,query,country")
+      echo "account $slug: re-check: $info2"
+      qip2=$(echo "$info2" | jq -r '.query // empty')
+      [ "$qip2" != "$qip" ] && { ok=0; reasons="$reasons exit IP changed on re-check;"; }
+      if [ "$ok" = "1" ]; then
+        local x xok
+        x=$(curl -s -m 15 "http://ipwho.is/${qip}?fields=country,country_code,city")
+        echo "account $slug: ipwho.is cross-check: $x"
+        xok=$(echo "$x" | jq -r '.success // empty')
+        if [ "$xok" = "false" ] || [ -z "$xok" ]; then
+          echo "account $slug: ipwho.is unavailable/rate-limited, skipping cross-check (ip-api already confirmed US twice)"
+        else
+          local xcc
+          xcc=$(echo "$x" | jq -r '.country_code // empty')
+          [ "$xcc" != "US" ] && { ok=0; reasons="$reasons ipwho.is country!=US;"; }
+        fi
+      fi
+    fi
+    if [ "$ok" != "1" ]; then
+      echo "account $slug: REJECT:$reasons"
+      [ -n "$created_id" ] && { api_post "/network/remove-client" "{\"client_id\": \"$created_id\"}" >/dev/null; echo "account $slug: removed created client"; }
+      sleep 15
+      continue
+    fi
+    echo "account $slug: ACCEPTED candidate; running live tests"
+    local code204 codex speed_out speed_bps dt
+    code204=$(curl -s -m 30 -o /dev/null -w "%{http_code}" --socks5-hostname "$socks" "https://www.google.com/generate_204")
+    codex=$(curl -s -m 30 -L -o /dev/null -w "%{http_code}" --socks5-hostname "$socks" "https://x.com/")
+    speed_out=$(curl -s -m 60 -o /dev/null -w "%{speed_download} %{time_total}" --socks5-hostname "$socks" "https://speed.cloudflare.com/__down?bytes=1000000")
+    speed_bps=$(echo "$speed_out" | awk '{print $1}')
+    dt=$(echo "$speed_out" | awk '{print $2}')
+    echo "account $slug: generate_204=$code204 x.com=$codex speed_download=$speed_bps B/s time_total=${dt}s"
+    if [ "$code204" != "204" ] || [ "$codex" != "200" ] || [ -z "$speed_bps" ] || [ "${speed_bps%.*}" = "0" ]; then
+      echo "account $slug: live test FAILED; removing"
+      [ -n "$created_id" ] && api_post "/network/remove-client" "{\"client_id\": \"$created_id\"}" >/dev/null
+      sleep 15
+      continue
+    fi
+    local city_s isp_s link speed_kb now iv cipher
+    city_s=$(echo "$city" | tr ' ' '-' | tr -cd 'A-Za-z0-9-.')
+    isp_s=$(echo "$isp" | tr ' ' '-' | tr -cd 'A-Za-z0-9-.')
+    link=$(printf 'socks://%s:@%s:%s#URnetwork-US-%s-%s-Clean' "$token" "$host" "$port" "$city_s" "$isp_s")
+    speed_kb=$(awk -v b="$speed_bps" 'BEGIN{printf "%.1f", b/1024}')
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    # encrypt the link (AES-256-CBC, ENC_KEY from secrets, fresh random IV)
+    iv=$(openssl rand -hex 16)
+    printf '%s' "$link" | openssl enc -aes-256-cbc -K "$ENC_KEY" -iv "$iv" | base64 -w0 > /tmp/cipher.b64
+    cipher=$(cat /tmp/cipher.b64)
+    rm -f /tmp/cipher.b64
+    jq -n --arg iv "$iv" --arg data "$cipher" '{iv: $iv, data: $data}' > "node-${slug}.json"
+    jq -n \
+      --arg tried "$tried" --arg exit_ip "$qip" --arg country "$country" \
+      --arg region "$region" --arg city "$city" --arg isp "$isp" --arg org "$org" \
+      --arg as "$as" --argjson proxy "$proxy" --argjson hosting "$hosting" \
+      --arg socks_host "$host" --argjson socks_port "$port" \
+      --arg generate_204 "$code204" --arg x_com "$codex" --arg speed_kbps "$speed_kb" \
+      --arg updated_at "$now" \
+      '{tried: ($tried|tonumber), exit_ip: $exit_ip, country: $country, region: $region,
+        city: $city, isp: $isp, org: $org, as: $as, proxy: $proxy, hosting: $hosting,
+        socks_host: $socks_host, socks_port: $socks_port,
+        generate_204: $generate_204, x_com: $x_com, speed_kbps: ($speed_kbps|tonumber),
+        updated_at: $updated_at}' > "status-${slug}.json"
+    jq -n --arg created_client_id "$created_id" --arg provider_client_id "$pid" \
+      --arg updated_at "$now" \
+      '{created_client_id: $created_client_id, provider_client_id: $provider_client_id,
+        updated_at: $updated_at}' > "state-${slug}.json"
+    ACCT_SOCKS5=$(link_to_socks5 "$link")
+    echo "account $slug: SUCCESS after $tried tries (exit $qip, $city, $isp)"
+    return 0
+  done
+  echo ""
+  echo "account $slug: ALL $tried TRIES FAILED"
+  return 1
+}
+
+# ---------- main: loop over accounts, build the pool ----------
+POOL=""          # comma-separated SOCKS5 values (tokens; never echoed)
+POOL_COUNT=0
+LIVE_SLUGS=""
+
+for SLUG in $ACCOUNTS; do
+  # resolve this account's API key
+  UPPER=$(echo "$SLUG" | tr '[:lower:]' '[:upper:]')
+  VAR="URN_API_KEY_${UPPER}"
+  KEY="${!VAR:-}"
+  if [ "$SLUG" = "04" ] && [ -z "$KEY" ]; then KEY="${URN_API_KEY:-}"; fi
+  if [ -z "$KEY" ]; then
+    echo "account $SLUG: no API key configured, skipping"
     continue
   fi
-  echo "ACCEPTED candidate; running live tests"
-  CODE204=$(curl -s -m 30 -o /dev/null -w "%{http_code}" --socks5-hostname "$SOCKS" "https://www.google.com/generate_204")
-  CODEX=$(curl -s -m 30 -L -o /dev/null -w "%{http_code}" --socks5-hostname "$SOCKS" "https://x.com/")
-  SPEED_OUT=$(curl -s -m 60 -o /dev/null -w "%{speed_download} %{time_total}" --socks5-hostname "$SOCKS" "https://speed.cloudflare.com/__down?bytes=1000000")
-  SPEED_BPS=$(echo "$SPEED_OUT" | awk '{print $1}')
-  DT=$(echo "$SPEED_OUT" | awk '{print $2}')
-  echo "generate_204=$CODE204 x.com=$CODEX speed_download=$SPEED_BPS B/s time_total=${DT}s"
-  if [ "$CODE204" != "204" ] || [ "$CODEX" != "200" ] || [ -z "$SPEED_BPS" ] || [ "${SPEED_BPS%.*}" = "0" ]; then
-    echo "live test FAILED; removing"
-    [ -n "$CREATED_ID" ] && api_post "/network/remove-client" "{\"client_id\": \"$CREATED_ID\"}" >/dev/null
-    sleep 15
+  ACCT_SOCKS5=""
+  if health_check_account "$SLUG"; then
+    echo "account $SLUG: current node healthy"
+  elif redraw_account "$SLUG"; then
+    echo "account $SLUG: new node drawn"
+  else
+    echo "account $SLUG: no live node this run"
     continue
   fi
-  CITY_S=$(echo "$CITY" | tr ' ' '-' | tr -cd 'A-Za-z0-9-.')
-  ISP_S=$(echo "$ISP" | tr ' ' '-' | tr -cd 'A-Za-z0-9-.')
-  LINK=$(printf 'socks://%s:@%s:%s#URnetwork-US-%s-%s-Clean' "$TOKEN" "$HOST" "$PORT" "$CITY_S" "$ISP_S")
-  SPEED_KB=$(awk -v b="$SPEED_BPS" 'BEGIN{printf "%.1f", b/1024}')
-  NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  # encrypt the link (AES-256-CBC, ENC_KEY from secrets, fresh random IV)
-  IV=$(openssl rand -hex 16)
-  printf '%s' "$LINK" | openssl enc -aes-256-cbc -K "$ENC_KEY" -iv "$IV" | base64 -w0 > /tmp/cipher.b64
-  CIPHER=$(cat /tmp/cipher.b64)
-  rm -f /tmp/cipher.b64
-  jq -n --arg iv "$IV" --arg data "$CIPHER" '{iv: $iv, data: $data}' > node.json
-  # sync panel #4 to the new node (panel follows every redraw)
-  WANT5=$(link_to_socks5 "$LINK")
-  if sync_panel4 "$WANT5"; then PANEL4_OK=true; else PANEL4_OK=false; echo "WARNING: panel #4 sync failed; node is published, panel will retry next run"; fi
-  PANEL4_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  jq -n \
-    --arg tried "$tried" --arg exit_ip "$QIP" --arg country "$COUNTRY" \
-    --arg region "$REGION" --arg city "$CITY" --arg isp "$ISP" --arg org "$ORG" \
-    --arg as "$AS" --argjson proxy "$PROXY" --argjson hosting "$HOSTING" \
-    --arg socks_host "$HOST" --argjson socks_port "$PORT" \
-    --arg generate_204 "$CODE204" --arg x_com "$CODEX" --arg speed_kbps "$SPEED_KB" \
-    --argjson panel4_updated "$PANEL4_OK" --arg panel4_updated_at "$PANEL4_AT" \
-    --arg updated_at "$NOW" \
-    '{tried: ($tried|tonumber), exit_ip: $exit_ip, country: $country, region: $region,
-      city: $city, isp: $isp, org: $org, as: $as, proxy: $proxy, hosting: $hosting,
-      socks_host: $socks_host, socks_port: $socks_port,
-      generate_204: $generate_204, x_com: $x_com, speed_kbps: ($speed_kbps|tonumber),
-      panel4_updated: $panel4_updated, panel4_updated_at: $panel4_updated_at,
-      updated_at: $updated_at}' > status.json
-  jq -n --arg created_client_id "$CREATED_ID" --arg provider_client_id "$PID" \
-    --arg updated_at "$NOW" \
-    '{created_client_id: $created_client_id, provider_client_id: $provider_client_id,
-      updated_at: $updated_at}' > state.json
-  echo "SUCCESS after $tried tries"
-  cat status.json
-  exit 0
+  # this account has a live node; add it to the pool
+  if [ -z "$POOL" ]; then POOL="$ACCT_SOCKS5"; else POOL="$POOL,$ACCT_SOCKS5"; fi
+  POOL_COUNT=$((POOL_COUNT+1))
+  LIVE_SLUGS="$LIVE_SLUGS $SLUG"
 done
+
+if [ "$POOL_COUNT" -eq 0 ]; then
+  echo ""
+  echo "NO LIVE NODE in any account, pool empty; leaving panel #4 as-is"
+  exit 2
+fi
+
 echo ""
-echo "ALL $tried TRIES FAILED, stopping as instructed"
-exit 2
+echo "live nodes in pool: $POOL_COUNT ($LIVE_SLUGS )"
+
+# ---------- sync panel #4 to the pool ----------
+PANEL4_OK=false
+if sync_panel4 "$POOL"; then PANEL4_OK=true; else echo "WARNING: panel #4 sync failed; nodes are published, panel will retry next run"; fi
+PANEL4_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+# ---------- combined public status (metadata only, NO tokens) ----------
+NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+: > /tmp/nodes.jsonl
+for SLUG in $LIVE_SLUGS; do
+  jq --arg acct "$SLUG" '. + {account: $acct}' "status-${SLUG}.json" >> /tmp/nodes.jsonl
+done
+NODES_JSON=$(jq -s '.' /tmp/nodes.jsonl)
+rm -f /tmp/nodes.jsonl
+jq -n --argjson nodes "$NODES_JSON" --argjson pool_count "$POOL_COUNT" \
+  --argjson panel4_updated "$PANEL4_OK" --arg panel4_updated_at "$PANEL4_AT" \
+  --arg updated_at "$NOW" \
+  '{nodes: $nodes, pool_count: $pool_count, panel4_updated: $panel4_updated,
+    panel4_updated_at: $panel4_updated_at, updated_at: $updated_at}' > status.json
+cat status.json
+echo "POOL OK: $POOL_COUNT live node(s), panel #4 sync: $PANEL4_OK"
+exit 0
