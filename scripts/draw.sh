@@ -111,15 +111,15 @@ if [ -z "$US_ID" ] || [ "$US_ID" = "null" ]; then
 fi
 echo "US location_id found"
 
-# ---------- 4. provider list, fastest first (top 10) ----------
+# ---------- 4. provider list, fastest first (top 20) ----------
 PROV_RESP=$(api_post "/network/find-providers2" "{\"specs\": [{\"location_id\": \"$US_ID\"}]}")
 PROV_COUNT=$(echo "$PROV_RESP" | jq -r '(.providers // .clients // []) | length')
 echo "providers returned: $PROV_COUNT"
-mapfile -t PROVIDERS < <(echo "$PROV_RESP" | jq -r '(.providers // .clients // []) | sort_by(-(.estimated_bytes_per_second // 0)) | .[0:10][] | "\(.client_id)\t\(.estimated_bytes_per_second // 0)"')
+mapfile -t PROVIDERS < <(echo "$PROV_RESP" | jq -r '(.providers // .clients // []) | sort_by(-(.estimated_bytes_per_second // 0)) | .[0:20][] | "\(.client_id)\t\(.estimated_bytes_per_second // 0)"')
 
 tried=0
 for line in "${PROVIDERS[@]}"; do
-  [ "$tried" -ge 10 ] && break
+  [ "$tried" -ge 20 ] && break
   tried=$((tried+1))
   PID=$(echo "$line" | cut -f1)
   SPEED=$(echo "$line" | cut -f2)
