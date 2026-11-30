@@ -1,0 +1,18 @@
+{
+  "tried": 4,
+  "exit_ip": "67.173.122.141",
+  "country": "United States",
+  "region": "Illinois",
+  "city": "Northbrook",
+  "isp": "Comcast Cable Communications, LLC",
+  "org": "Comcast Cable Communications, IP Services",
+  "as": "AS7922 Comcast Cable Communications, LLC",
+  "proxy": false,
+  "hosting": false,
+  "socks_host": "crisp.bringyour.com",
+  "socks_port": 7171,
+  "generate_204": "204",
+  "x_com": "200",
+  "speed_kbps": 403.2,
+  "updated_at": "2026-11-30T13:11:58Z"
+}
