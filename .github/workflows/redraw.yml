@@ -2,7 +2,7 @@ name: URnetwork node watchdog
 
 on:
   schedule:
-    - cron: '0 */4 * * *'  # every 4 hours
+    - cron: '*/30 * * * *'  # every 30 minutes
   workflow_dispatch:       # manual re-draw
 
 permissions:
