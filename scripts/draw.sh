@@ -177,8 +177,13 @@ for line in "${PROVIDERS[@]}"; do
     if [ "$OK" = "1" ]; then
       X=$(curl -s -m 15 "http://ipwho.is/${QIP}?fields=country,country_code,city")
       echo "ipwho.is cross-check: $X"
-      XCC=$(echo "$X" | jq -r '.country_code // empty')
-      [ "$XCC" != "US" ] && { OK=0; REASONS="$REASONS ipwho.is country!=US;"; }
+      XOK=$(echo "$X" | jq -r '.success // empty')
+      if [ "$XOK" = "false" ] || [ -z "$XOK" ]; then
+        echo "ipwho.is unavailable/rate-limited, skipping cross-check (ip-api already confirmed US twice)"
+      else
+        XCC=$(echo "$X" | jq -r '.country_code // empty')
+        [ "$XCC" != "US" ] && { OK=0; REASONS="$REASONS ipwho.is country!=US;"; }
+      fi
     fi
   fi
   if [ "$OK" != "1" ]; then
