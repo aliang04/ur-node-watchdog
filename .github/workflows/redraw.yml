@@ -14,9 +14,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check / redraw node
+      - name: Check / redraw nodes
         env:
           URN_API_KEY: ${{ secrets.URN_API_KEY }}
+          URN_API_KEY_04: ${{ secrets.URN_API_KEY_04 }}
+          URN_API_KEY_07: ${{ secrets.URN_API_KEY_07 }}
+          URN_API_KEY_HACKERBROXING: ${{ secrets.URN_API_KEY_HACKERBROXING }}
+          URN_API_KEY_PRIME8: ${{ secrets.URN_API_KEY_PRIME8 }}
+          URN_API_KEY_WILLIAM88: ${{ secrets.URN_API_KEY_WILLIAM88 }}
           ENC_KEY: ${{ secrets.ENC_KEY }}
           PANEL4_PASSWORD: ${{ secrets.PANEL4_PASSWORD }}
         run: bash scripts/draw.sh
@@ -25,6 +30,6 @@ jobs:
         run: |
           git config user.name "ur-watchdog"
           git config user.email "ur-watchdog@users.noreply.github.com"
-          git add node.json status.json state.json
+          git add node-*.json status-*.json state-*.json status.json
           git diff --cached --quiet || git commit -m "node update $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           git push
