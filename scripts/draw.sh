@@ -2,6 +2,11 @@
 # URnetwork clean US residential node watchdog (GitHub Action version).
 # Adapted from the verified urn-draw.sh (ran on Stockholm 2026-11-30).
 # - URN_API_KEY and ENC_KEY come from environment (GitHub Secrets).
+# - PANEL4_PASSWORD (GitHub Secret) lets it keep CFPilot panel #4's SOCKS5
+#   in sync with the current node: after a healthy check and after every
+#   redraw it PUTs the panel's /config so the panel follows the node.
+#   If the panel sync fails, the node is still published and the next run
+#   retries the sync (panel4_updated in status.json records the outcome).
 # - First health-checks the current node (decrypt node.json, test it).
 #   Only redraws when it is dead or missing.
 # - Free tier allows 1 active proxy: the old client is removed before drawing.
@@ -25,6 +30,36 @@ socks_curl_url() { # $1 = socks://TOKEN@host:port#name -> socks5h://TOKEN@host:p
   echo "$1" | sed -e 's|^socks://|socks5h://|' -e 's|#.*||'
 }
 
+link_to_socks5() { # socks://TOKEN:@host:port#name -> TOKEN@host:port (panel SOCKS5 value)
+  echo "$1" | sed -e 's|^socks://||' -e 's|#.*$||' -e 's|:@|@|'
+}
+
+# ---------- panel #4 sync ----------
+# Ensures CFPilot panel #4's SOCKS5 equals the current node, so the panel
+# follows every redraw. Uses the panel's own API (login -> PUT /config).
+# PANEL4_PASSWORD comes from GitHub Secrets; never printed.
+PANEL4_BASE="${PANEL4_BASE:-https://ozcu6b27y5.pages.dev}"
+PANEL4_PASSWORD="${PANEL4_PASSWORD:-}"
+PANEL4_JAR="/tmp/panel4-cookies.txt"
+sync_panel4() { # $1 = desired socks5 value (TOKEN@host:port)
+  local want="$1"
+  [ -z "$PANEL4_PASSWORD" ] && { echo "panel #4 sync skipped: PANEL4_PASSWORD not set"; return 1; }
+  rm -f "$PANEL4_JAR"
+  local login_code
+  login_code=$(printf '%s' "{\"password\": \"$PANEL4_PASSWORD\"}" | curl -s -m 30 -o /dev/null -w "%{http_code}" -c "$PANEL4_JAR" -b "$PANEL4_JAR" -X POST "$PANEL4_BASE/api/v1/login" -H "Content-Type: application/json" --data @-)
+  if [ "$login_code" != "200" ]; then echo "panel #4 login failed: HTTP $login_code"; return 1; fi
+  local cur
+  cur=$(curl -s -m 30 -b "$PANEL4_JAR" "$PANEL4_BASE/api/v1/config" | jq -r '.config.socks5 // empty')
+  if [ "$cur" = "$want" ]; then echo "panel #4 already in sync"; return 0; fi
+  local put_code
+  put_code=$(printf '%s' "{\"config\": {\"socks5\": \"$want\"}}" | curl -s -m 30 -o /dev/null -w "%{http_code}" -b "$PANEL4_JAR" -X PUT "$PANEL4_BASE/api/v1/config" -H "Content-Type: application/json" --data @-)
+  if [ "$put_code" != "200" ]; then echo "panel #4 config PUT failed: HTTP $put_code"; return 1; fi
+  cur=$(curl -s -m 30 -b "$PANEL4_JAR" "$PANEL4_BASE/api/v1/config" | jq -r '.config.socks5 // empty')
+  if [ "$cur" = "$want" ]; then echo "panel #4 updated to current node"; return 0; fi
+  echo "panel #4 update verification failed"
+  return 1
+}
+
 # ---------- 1. health-check current node ----------
 if [ -f node.json ]; then
   IV=$(jq -r '.iv // empty' node.json)
@@ -37,8 +72,16 @@ if [ -f node.json ]; then
       CODE=$(curl -s -m 15 -o /dev/null -w "%{http_code}" --socks5-hostname "$CUR_SOCKS" "https://www.google.com/generate_204")
       echo "health-check current node: generate_204=$CODE"
       if [ "$CODE" = "204" ]; then
-        echo "current node healthy, nothing to do"
+        echo "current node healthy"
+        WANT5=$(link_to_socks5 "$CUR_LINK")
         rm -f /tmp/cipher.bin /tmp/link.txt
+        if sync_panel4 "$WANT5"; then
+          [ -f status.json ] && jq '.panel4_updated = true' status.json > /tmp/status.json && mv /tmp/status.json status.json
+          echo "panel #4 in sync, nothing to do"
+        else
+          echo "WARNING: panel #4 sync failed; will retry next run"
+          [ -f status.json ] && jq '.panel4_updated = false' status.json > /tmp/status.json && mv /tmp/status.json status.json
+        fi
         exit 0
       fi
     else
@@ -168,17 +211,23 @@ for line in "${PROVIDERS[@]}"; do
   CIPHER=$(cat /tmp/cipher.b64)
   rm -f /tmp/cipher.b64
   jq -n --arg iv "$IV" --arg data "$CIPHER" '{iv: $iv, data: $data}' > node.json
+  # sync panel #4 to the new node (panel follows every redraw)
+  WANT5=$(link_to_socks5 "$LINK")
+  if sync_panel4 "$WANT5"; then PANEL4_OK=true; else PANEL4_OK=false; echo "WARNING: panel #4 sync failed; node is published, panel will retry next run"; fi
+  PANEL4_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   jq -n \
     --arg tried "$tried" --arg exit_ip "$QIP" --arg country "$COUNTRY" \
     --arg region "$REGION" --arg city "$CITY" --arg isp "$ISP" --arg org "$ORG" \
     --arg as "$AS" --argjson proxy "$PROXY" --argjson hosting "$HOSTING" \
     --arg socks_host "$HOST" --argjson socks_port "$PORT" \
     --arg generate_204 "$CODE204" --arg x_com "$CODEX" --arg speed_kbps "$SPEED_KB" \
+    --argjson panel4_updated "$PANEL4_OK" --arg panel4_updated_at "$PANEL4_AT" \
     --arg updated_at "$NOW" \
     '{tried: ($tried|tonumber), exit_ip: $exit_ip, country: $country, region: $region,
       city: $city, isp: $isp, org: $org, as: $as, proxy: $proxy, hosting: $hosting,
       socks_host: $socks_host, socks_port: $socks_port,
       generate_204: $generate_204, x_com: $x_com, speed_kbps: ($speed_kbps|tonumber),
+      panel4_updated: $panel4_updated, panel4_updated_at: $panel4_updated_at,
       updated_at: $updated_at}' > status.json
   jq -n --arg created_client_id "$CREATED_ID" --arg provider_client_id "$PID" \
     --arg updated_at "$NOW" \
