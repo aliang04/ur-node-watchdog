@@ -3,6 +3,13 @@
 # Manages up to 5 URnetwork accounts (one node each) and pools them into
 # CFPilot panel #4's SOCKS5 (comma-separated, sequential failover), so a
 # single dead node no longer takes the residential line down.
+# - STAGGERED schedule: the workflow runs every 30 minutes, but each run
+#   checks only ONE account. The 5 accounts rotate, one per run, so each
+#   account is checked once every 2.5 hours (5 runs x 30 min) and never
+#   all at once. The slot comes from the UTC 30-minute period index
+#   ((hour*2 + minute/30) % 5). The pool is rebuilt from ALL accounts'
+#   stored node files each run, so the other 4 nodes stay in the pool
+#   while one is being checked.
 # - Each account needs URN_API_KEY_<SLUG> from environment (GitHub Secrets).
 #   Slugs: 04, 07, hackerbroxing, prime8, william88. Account 04 also falls
 #   back to the legacy URN_API_KEY secret. An account with no key is skipped
@@ -107,6 +114,34 @@ health_check_account() {
     return 0
   fi
   return 1
+}
+
+# ---------- load one account's stored SOCKS5 value (no network) ----------
+# $1 = slug. Decrypts node-<slug>.json and sets ACCT_SOCKS5; returns 0 on
+# success, 1 if the file is missing/unreadable. Used to rebuild the pool
+# from ALL accounts' stored nodes without health-checking them (the stagger
+# means only one account gets a live check per run; the others' last-known
+# nodes stay in the pool from their files).
+load_account_socks5() {
+  local slug="$1"
+  local node_file="node-${slug}.json"
+  ACCT_SOCKS5=""
+  [ -f "$node_file" ] || return 1
+  local iv data
+  iv=$(jq -r '.iv // empty' "$node_file")
+  data=$(jq -r '.data // empty' "$node_file")
+  [ -n "$iv" ] && [ -n "$data" ] || return 1
+  echo "$data" | base64 -d > /tmp/cipher.bin 2>/dev/null
+  if ! openssl enc -d -aes-256-cbc -K "$ENC_KEY" -iv "$iv" -in /tmp/cipher.bin -out /tmp/link.txt 2>/dev/null; then
+    rm -f /tmp/cipher.bin /tmp/link.txt
+    return 1
+  fi
+  local link
+  link=$(cat /tmp/link.txt)
+  rm -f /tmp/cipher.bin /tmp/link.txt
+  [ -n "$link" ] || return 1
+  ACCT_SOCKS5=$(link_to_socks5 "$link")
+  return 0
 }
 
 # ---------- redraw one account ----------
@@ -281,34 +316,63 @@ redraw_account() {
   return 1
 }
 
-# ---------- main: loop over accounts, build the pool ----------
+# ---------- staggered run: check ONE account, rebuild pool from all ----------
+# One account per 30-minute run, rotating. Slot from the UTC 30-minute
+# period index: ((hour*2 + minute/30) % 5) -> 0..4.
+#   0 -> 04, 1 -> 07, 2 -> hackerbroxing, 3 -> prime8, 4 -> william88.
+# Each account is checked once every 2.5 hours (5 runs x 30 min).
+HOUR=$(date -u +%H)
+MINUTE=$(date -u +%M)
+PERIOD=$(( 10#$HOUR * 2 + 10#$MINUTE / 30 ))
+SLOT=$(( PERIOD % 5 ))
+ACCOUNTS_ARR=(04 07 hackerbroxing prime8 william88)
+TARGET="${ACCOUNTS_ARR[$SLOT]}"
+echo "staggered run: UTC ${HOUR}:${MINUTE} period $PERIOD -> slot $SLOT -> target account $TARGET"
+
+# resolve the target account's API key
+UPPER=$(echo "$TARGET" | tr '[:lower:]' '[:upper:]')
+VAR="URN_API_KEY_${UPPER}"
+KEY="${!VAR:-}"
+if [ "$TARGET" = "04" ] && [ -z "$KEY" ]; then KEY="${URN_API_KEY:-}"; fi
+
+TARGET_LIVE=0
+if [ -z "$KEY" ]; then
+  echo "account $TARGET: no API key configured, skipping this run"
+else
+  ACCT_SOCKS5=""
+  if health_check_account "$TARGET"; then
+    echo "account $TARGET: current node healthy"
+    TARGET_LIVE=1
+  elif redraw_account "$TARGET"; then
+    echo "account $TARGET: new node drawn"
+    TARGET_LIVE=1
+  else
+    echo "account $TARGET: no live node this run"
+  fi
+fi
+
+# Build the pool from ALL accounts' stored node files. The other accounts
+# are NOT health-checked this run (that's the stagger); their last-known
+# nodes stay in the pool. The target account is included only if it was
+# confirmed live this run (a failed redraw must not leave its dead node
+# in the pool).
 POOL=""          # comma-separated SOCKS5 values (tokens; never echoed)
 POOL_COUNT=0
 LIVE_SLUGS=""
 
 for SLUG in $ACCOUNTS; do
-  # resolve this account's API key
-  UPPER=$(echo "$SLUG" | tr '[:lower:]' '[:upper:]')
-  VAR="URN_API_KEY_${UPPER}"
-  KEY="${!VAR:-}"
-  if [ "$SLUG" = "04" ] && [ -z "$KEY" ]; then KEY="${URN_API_KEY:-}"; fi
-  if [ -z "$KEY" ]; then
-    echo "account $SLUG: no API key configured, skipping"
+  if [ "$SLUG" = "$TARGET" ] && [ "$TARGET_LIVE" != "1" ]; then
+    echo "account $SLUG: target this run but not live, excluded from pool"
     continue
   fi
   ACCT_SOCKS5=""
-  if health_check_account "$SLUG"; then
-    echo "account $SLUG: current node healthy"
-  elif redraw_account "$SLUG"; then
-    echo "account $SLUG: new node drawn"
+  if load_account_socks5 "$SLUG"; then
+    if [ -z "$POOL" ]; then POOL="$ACCT_SOCKS5"; else POOL="$POOL,$ACCT_SOCKS5"; fi
+    POOL_COUNT=$((POOL_COUNT+1))
+    LIVE_SLUGS="$LIVE_SLUGS $SLUG"
   else
-    echo "account $SLUG: no live node this run"
-    continue
+    echo "account $SLUG: no stored node file, not in pool"
   fi
-  # this account has a live node; add it to the pool
-  if [ -z "$POOL" ]; then POOL="$ACCT_SOCKS5"; else POOL="$POOL,$ACCT_SOCKS5"; fi
-  POOL_COUNT=$((POOL_COUNT+1))
-  LIVE_SLUGS="$LIVE_SLUGS $SLUG"
 done
 
 if [ "$POOL_COUNT" -eq 0 ]; then
