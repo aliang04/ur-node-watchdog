@@ -58,10 +58,29 @@
       "speed_kbps": 358.9,
       "updated_at": "2026-12-01T00:04:52Z",
       "account": "hackerbroxing"
+    },
+    {
+      "tried": 6,
+      "exit_ip": "78.105.172.27",
+      "country": "United States",
+      "region": "Virginia",
+      "city": "Ashburn",
+      "isp": "RCN",
+      "org": "",
+      "as": "AS6079 RCN",
+      "proxy": false,
+      "hosting": false,
+      "socks_host": "by-us-fmt-5-edge-7.bringyour.com",
+      "socks_port": 7159,
+      "generate_204": "204",
+      "x_com": "200",
+      "speed_kbps": 191.4,
+      "updated_at": "2026-12-01T00:18:44Z",
+      "account": "william88"
     }
   ],
-  "pool_count": 3,
-  "panel4_updated": true,
-  "panel4_updated_at": "2026-12-01T00:04:54Z",
-  "updated_at": "2026-12-01T00:04:54Z"
+  "pool_count": 4,
+  "panel4_updated": false,
+  "panel4_updated_at": "2026-12-01T00:18:46Z",
+  "updated_at": "2026-12-01T00:18:46Z"
 }
