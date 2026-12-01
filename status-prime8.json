@@ -1,0 +1,18 @@
+{
+  "tried": 15,
+  "exit_ip": "5.151.195.207",
+  "country": "United States",
+  "region": "Maryland",
+  "city": "Lanham-Seabrook",
+  "isp": "RCN",
+  "org": "As6079",
+  "as": "AS6079 RCN",
+  "proxy": false,
+  "hosting": false,
+  "socks_host": "by-us-fmt-5-edge-7.bringyour.com",
+  "socks_port": 7159,
+  "generate_204": "204",
+  "x_com": "200",
+  "speed_kbps": 144.3,
+  "updated_at": "2026-12-01T00:41:12Z"
+}

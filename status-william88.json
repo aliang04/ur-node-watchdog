@@ -1,6 +1,6 @@
 {
-  "tried": 6,
-  "exit_ip": "78.105.172.27",
+  "tried": 15,
+  "exit_ip": "78.105.172.106",
   "country": "United States",
   "region": "Virginia",
   "city": "Ashburn",
@@ -9,10 +9,10 @@
   "as": "AS6079 RCN",
   "proxy": false,
   "hosting": false,
-  "socks_host": "by-us-fmt-5-edge-7.bringyour.com",
-  "socks_port": 7159,
+  "socks_host": "by-us-fmt-5-edge-0.bringyour.com",
+  "socks_port": 7147,
   "generate_204": "204",
   "x_com": "200",
-  "speed_kbps": 191.4,
-  "updated_at": "2026-12-01T00:18:44Z"
+  "speed_kbps": 392.1,
+  "updated_at": "2026-12-01T00:46:56Z"
 }
