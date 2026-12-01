@@ -2,8 +2,14 @@ name: URnetwork node watchdog
 
 on:
   schedule:
-    - cron: '*/30 * * * *'  # every 30 minutes
+    - cron: '*/30 * * * *'  # every 30 minutes; draw.sh checks ONE account per run (staggered, rotating)
   workflow_dispatch:       # manual re-draw
+
+# Never run two watchdog runs at once: a long redraw (up to ~12 min) must
+# not overlap the next 30-minute run, or their Publish pushes conflict.
+concurrency:
+  group: ur-node-watchdog
+  cancel-in-progress: false
 
 permissions:
   contents: write
