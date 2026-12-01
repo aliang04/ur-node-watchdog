@@ -10,6 +10,12 @@
 #   ((hour*2 + minute/30) % 5). The pool is rebuilt from ALL accounts'
 #   stored node files each run, so the other 4 nodes stay in the pool
 #   while one is being checked.
+# - POOL ORDER: the pool is rebuilt in freshness order, not fixed account
+#   order. The target account (just health-checked this run) goes first,
+#   then the account checked 30 min ago, 60 min ago, etc. A node confirmed
+#   alive 2 hours ago is more likely dead than one confirmed 30 min ago,
+#   so the freshest goes first and a dead node no longer sits at the front
+#   blocking the connection for 6 seconds per try.
 # - Each account needs URN_API_KEY_<SLUG> from environment (GitHub Secrets).
 #   Slugs: 04, 07, hackerbroxing, prime8, william88. Account 04 also falls
 #   back to the legacy URN_API_KEY secret. An account with no key is skipped
@@ -351,16 +357,27 @@ else
   fi
 fi
 
-# Build the pool from ALL accounts' stored node files. The other accounts
-# are NOT health-checked this run (that's the stagger); their last-known
-# nodes stay in the pool. The target account is included only if it was
-# confirmed live this run (a failed redraw must not leave its dead node
-# in the pool).
+# Build the pool from ALL accounts' stored node files, in FRESHNESS order
+# (most recently checked first). The target (just checked this run) goes
+# first, then the account checked 30 min ago, 60 min ago, etc. The other
+# accounts are NOT health-checked this run (that's the stagger); their
+# last-known nodes stay in the pool. The target account is included only
+# if it was confirmed live this run (a failed redraw must not leave its
+# dead node in the pool).
 POOL=""          # comma-separated SOCKS5 values (tokens; never echoed)
 POOL_COUNT=0
 LIVE_SLUGS=""
 
-for SLUG in $ACCOUNTS; do
+# freshness order: SLOT (just now), SLOT-1 (30 min ago), SLOT-2 (60 min),
+# SLOT-3 (90 min), SLOT-4 (120 min), wrapping around the 5 accounts.
+ORDERED_SLUGS=""
+for k in 0 1 2 3 4; do
+  IDX=$(( (SLOT - k + 5) % 5 ))
+  ORDERED_SLUGS="$ORDERED_SLUGS ${ACCOUNTS_ARR[$IDX]}"
+done
+echo "pool order by freshness:$ORDERED_SLUGS"
+
+for SLUG in $ORDERED_SLUGS; do
   if [ "$SLUG" = "$TARGET" ] && [ "$TARGET_LIVE" != "1" ]; then
     echo "account $SLUG: target this run but not live, excluded from pool"
     continue
