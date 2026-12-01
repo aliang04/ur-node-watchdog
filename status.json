@@ -1,22 +1,22 @@
 {
   "nodes": [
     {
-      "tried": 5,
-      "exit_ip": "47.160.20.145",
+      "tried": 6,
+      "exit_ip": "78.105.172.87",
       "country": "United States",
-      "region": "Texas",
-      "city": "Kyle",
-      "isp": "Frontier Communications Corporation",
-      "org": "Frontier Communications Solutions",
-      "as": "AS5650 Verizon Business",
+      "region": "Virginia",
+      "city": "Ashburn",
+      "isp": "RCN",
+      "org": "",
+      "as": "AS6079 RCN",
       "proxy": false,
       "hosting": false,
-      "socks_host": "by-us-fmt-5-edge-7.bringyour.com",
-      "socks_port": 7165,
+      "socks_host": "by-us-fmt-5-edge-4.bringyour.com",
+      "socks_port": 7129,
       "generate_204": "204",
       "x_com": "200",
-      "speed_kbps": 416.7,
-      "updated_at": "2026-12-01T00:27:33Z",
+      "speed_kbps": 283.8,
+      "updated_at": "2026-12-01T05:13:08Z",
       "account": "04"
     },
     {
@@ -97,7 +97,7 @@
     }
   ],
   "pool_count": 5,
-  "panel4_updated": true,
-  "panel4_updated_at": "2026-12-01T04:50:34Z",
-  "updated_at": "2026-12-01T04:50:34Z"
+  "panel4_updated": false,
+  "panel4_updated_at": "2026-12-01T05:13:10Z",
+  "updated_at": "2026-12-01T05:13:10Z"
 }
